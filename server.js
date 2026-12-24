@@ -1,73 +1,57 @@
 import express from "express";
-import crypto from "node:crypto";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import dotenv from "dotenv";
-
-dotenv.config();
+import cors from "cors";
+import crypto from "crypto";
+import path from "path";
+import { fileURLToPath } from "url";
+import "dotenv/config";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = Number(process.env.PORT || 3000);
+app.use(cors());
+app.use(express.json({ limit: "2mb" }));
 
-app.use(express.json({ limit: "1mb" }));
-// Serve static assets from project root (index.html lives in project root, NOT public/)
-app.use(express.static(__dirname));
+// =============================================================================
+// ENVIRONMENT & CONFIGURATION
+// =============================================================================
+const PORT = process.env.PORT || 3000;
+const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
+const AUTHORIZED_CHAT_ID = String(process.env.TELEGRAM_CHAT_ID || "").trim();
+const WEBHOOK_SECRET = TELEGRAM_BOT_TOKEN
+  ? crypto
+      .createHash("sha256")
+      .update(`telegram-webhook:${TELEGRAM_BOT_TOKEN}`)
+      .digest("hex")
+  : "";
 
-// ---------------------------------------------------------------------------
-// Constants & Helpers
-// ---------------------------------------------------------------------------
-const ET_PHONE_REGEX = /^(?:(?:\+|00)?251|0)([79]\d{8})$/;
-const ALLOWED_DURATIONS = new Set([6, 12, 18, 24, 36]);
+const TELEGRAM_API = TELEGRAM_BOT_TOKEN
+  ? `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}`
+  : "";
 
-const STAGE_TO_SHORT = {
+// In-memory store (replace with PostgreSQL / Supabase pool in production)
+const applications = new Map();
+const telegramMessageRefs = new Map(); // appId -> { chatId, messageId, lastPingId }
+
+// =============================================================================
+// HELPERS & VALIDATION
+// =============================================================================
+const PHONE_REGEX = /^(?:(?:\+|00)?251|0)([79]\d{8})$/;
+const VALID_DURATIONS = new Set([6, 12, 18, 24, 36]);
+const VALID_LANGUAGES = new Set(["en", "am", "om"]);
+
+const STAGE_TO_CODE = {
   first_pin_waiting_admin: "f",
   otp_waiting_admin: "o",
   second_pin_waiting_admin: "s",
   eligibility_waiting: "e",
 };
 
-const SHORT_TO_STAGE = {
+const CODE_TO_STAGE = {
   f: "first_pin_waiting_admin",
   o: "otp_waiting_admin",
   s: "second_pin_waiting_admin",
   e: "eligibility_waiting",
-};
-
-const STAGE_LABELS = {
-  first_pin: { latest: "📝 Application submitted" },
-  first_pin_waiting_admin: {
-    latest: "🔐 First PIN submitted",
-    action: "approve or reject First PIN",
-    approve: "✅ Approve First PIN",
-    reject: "❌ Reject First PIN",
-  },
-  otp_verification: { latest: "✅ First PIN approved" },
-  otp_waiting_admin: {
-    latest: "📩 OTP submitted",
-    action: "approve or reject OTP",
-    approve: "✅ Approve OTP",
-    reject: "❌ Reject OTP",
-  },
-  second_pin: { latest: "✅ OTP approved" },
-  second_pin_waiting_admin: {
-    latest: "🔒 Second PIN submitted",
-    action: "approve or reject Second PIN",
-    approve: "✅ Approve Second PIN",
-    reject: "❌ Reject Second PIN",
-  },
-  eligibility: { latest: "✅ Second PIN approved" },
-  eligibility_waiting: {
-    latest: "📊 Eligibility check requested",
-    action: "approve or reject Loan",
-    approve: "✅ Approve Loan",
-    reject: "❌ Reject Loan",
-  },
-  completed: { latest: "🎉 Loan approved" },
-  eligibility_rejected: { latest: "⛔ Loan rejected" },
-  rejected: { latest: "⛔ Loan rejected" },
 };
 
 const REJECTION_MESSAGES = {
@@ -88,8 +72,8 @@ const REJECTION_MESSAGES = {
   },
   eligibility: {
     en: "Sorry You are not eligible to receive our loans.",
-    am: "ይቅርታ፣ ብድራችንን ለማግኘት ብቁ አይደሉም።",
-    om: "Dhiifama, liqii keenya fudhachuuf ulaagaa hin guutne.",
+    am: "ይቅርታ ብድራችንን ለማግኘት ብቁ አይደሉም።",
+    om: "Dhiifama liqii keenya argachuuf ulaagaa hin guuttan.",
   },
 };
 
@@ -97,240 +81,226 @@ function sha256(value) {
   return crypto.createHash("sha256").update(String(value)).digest("hex");
 }
 
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+function normalizePhone(input) {
+  const cleaned = String(input || "").replace(/[\s\-()]/g, "");
+  const match = cleaned.match(PHONE_REGEX);
+  if (!match) return null;
+  return `+251${match[1]}`;
 }
 
-function formatEtb(amount) {
-  return `ETB ${Number(amount || 0).toLocaleString("en-US", {
+function formatETB(amount) {
+  return Number(amount || 0).toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  })}`;
+  });
 }
 
-function normalizeEtPhone(raw) {
-  const cleaned = String(raw || "").replace(/[\s\-()]/g, "");
-  const match = ET_PHONE_REGEX.exec(cleaned);
-  return match ? `+251${match[1]}` : null;
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
-function calculateLoan(amount, months) {
-  const totalRepayment = amount * (1 + 0.05 * (months / 12));
-  const monthlyInstallment = totalRepayment / months;
+function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a || ""));
+  const bufB = Buffer.from(String(b || ""));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isAuthorizedTelegram(chatId) {
+  if (!AUTHORIZED_CHAT_ID) return false;
+  return String(chatId) === AUTHORIZED_CHAT_ID;
+}
+
+// =============================================================================
+// TELEGRAM API WRAPPERS
+// =============================================================================
+async function callTelegram(method, payload) {
+  if (!TELEGRAM_API) {
+    console.warn("[Telegram] TELEGRAM_BOT_TOKEN not configured.");
+    return null;
+  }
+  const res = await fetch(`${TELEGRAM_API}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  return data;
+}
+
+function buildInlineKeyboard(record) {
+  const code = STAGE_TO_CODE[record.current_stage];
+  if (!code) return undefined;
+
+  const labels = {
+    first_pin_waiting_admin: ["✅ Approve First PIN", "❌ Reject First PIN"],
+    otp_waiting_admin: ["✅ Approve OTP", "❌ Reject OTP"],
+    second_pin_waiting_admin: ["✅ Approve Second PIN", "❌ Reject Second PIN"],
+    eligibility_waiting: ["✅ Approve Loan", "❌ Reject Loan"],
+  };
+
+  const [approveLabel, rejectLabel] = labels[record.current_stage];
   return {
-    totalRepayment: Number(totalRepayment.toFixed(2)),
-    monthlyInstallment: Number(monthlyInstallment.toFixed(2)),
-    depositRequirement: Number((amount * 0.1).toFixed(2)),
+    inline_keyboard: [
+      [
+        { text: approveLabel, callback_data: `a:${record.id}:${code}` },
+        { text: rejectLabel, callback_data: `r:${record.id}:${code}` },
+      ],
+    ],
   };
 }
 
-function verifyTelegramSecret(headerToken, apiKey) {
-  if (!headerToken || !apiKey) return false;
-  const expected = crypto
-    .createHmac("sha256", apiKey)
-    .update(`telegram-webhook:${apiKey}`)
-    .digest("hex");
-  const a = Buffer.from(headerToken);
-  const b = Buffer.from(expected);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
+function buildTelegramCard(record, latestEvent = "Application updated") {
+  const isWaiting = Boolean(STAGE_TO_CODE[record.current_stage]);
+  const statusIcon =
+    record.application_status === "completed"
+      ? "🟢"
+      : record.application_status === "rejected"
+        ? "🔴"
+        : "🟡";
 
-// ---------------------------------------------------------------------------
-// In-Memory Stores
-// ---------------------------------------------------------------------------
-const applications = new Map();
-const telegramAdmins = new Map(); // telegram_user_id -> { telegram_user_id, chat_id, display_name, telegram_username, is_active, last_ping_message_id }
-const telegramMessageRefs = new Map(); // `${appId}:${chatId}` -> { message_id, last_signature }
-
-// Seed default Telegram admin from environment if provided
-if (process.env.TELEGRAM_ADMIN_CHAT_ID) {
-  const chatId = Number(process.env.TELEGRAM_ADMIN_CHAT_ID);
-  if (Number.isFinite(chatId)) {
-    telegramAdmins.set(chatId, {
-      telegram_user_id: chatId,
-      chat_id: chatId,
-      display_name: "Primary Admin",
-      telegram_username: null,
-      is_active: true,
-      last_ping_message_id: null,
-    });
+  const stageLabel = record.current_stage.replace(/_/g, " ");
+  const submittedLines = [];
+  if (record.first_pin_value) {
+    submittedLines.push(
+      `<b>First PIN:</b> <code>${escapeHtml(record.first_pin_value)}</code> <i>(${record.first_pin_status})</i>`
+    );
   }
-}
-
-function getAppOrVerify(id, secret) {
-  const record = applications.get(id);
-  if (!record) return { error: "APPLICATION_NOT_FOUND", status: 404 };
-  if (record.applicant_secret_hash !== sha256(secret)) {
-    return { error: "UNAUTHORIZED", status: 401 };
+  if (record.otp_value) {
+    submittedLines.push(
+      `<b>OTP:</b> <code>${escapeHtml(record.otp_value)}</code> <i>(${record.otp_status})</i>`
+    );
   }
-  return { record };
-}
-
-function sanitizeForClient(record) {
-  const { applicant_secret_hash, first_pin_hash, otp_hash, second_pin_hash, ...safe } = record;
-  return safe;
-}
-
-// ---------------------------------------------------------------------------
-// Telegram Bot Integration (Dual-Direction, Single Lifecycle Card + Pings)
-// ---------------------------------------------------------------------------
-async function callTelegram(method, payload) {
-  const token = process.env.TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_API_KEY || "";
-  if (!token) return { ok: false, description: "TELEGRAM_BOT_TOKEN not configured" };
-
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    return await res.json();
-  } catch (err) {
-    console.error(`Telegram API error (${method}):`, err.message);
-    return { ok: false, description: err.message };
+  if (record.second_pin_value) {
+    submittedLines.push(
+      `<b>Second PIN:</b> <code>${escapeHtml(record.second_pin_value)}</code> <i>(${record.second_pin_status})</i>`
+    );
   }
-}
 
-function buildCardHtml(record, eventNote) {
-  const meta = STAGE_LABELS[record.current_stage] || { latest: record.current_stage };
-  const badge =
-    record.current_stage.endsWith("_waiting_admin") || record.current_stage === "eligibility_waiting"
-      ? "🟡"
-      : record.application_status === "completed"
-        ? "🟢"
-        : record.application_status === "rejected"
-          ? "🔴"
-          : "🔵";
+  let actionLine = "";
+  if (isWaiting) {
+    const stepName =
+      record.current_stage === "first_pin_waiting_admin"
+        ? "First PIN"
+        : record.current_stage === "otp_waiting_admin"
+          ? "OTP"
+          : record.current_stage === "second_pin_waiting_admin"
+            ? "Second PIN"
+            : "Loan Eligibility";
+    actionLine = `\n⚠️ <b>Action required:</b> approve or reject ${stepName}`;
+  }
 
-  const lines = [
-    `${badge} <b>CBE LOANS CREDIT APPLICATION</b>`,
-    `<b>Latest:</b> ${escapeHtml(eventNote || meta.latest)}`,
-    "",
-    "<b>👤 Applicant</b>",
+  return [
+    `${statusIcon} <b>CBE LOANS CREDIT APPLICATION</b>`,
+    `<b>Latest:</b> ${escapeHtml(latestEvent)}`,
+    ``,
+    `<b>👤 Applicant</b>`,
     `<b>Name:</b> ${escapeHtml(record.full_name)}`,
     `<b>Phone:</b> ${escapeHtml(record.phone_number)}`,
     `<b>Country:</b> Ethiopia`,
     `<b>Town:</b> ${escapeHtml(record.town)}`,
     `<b>Region:</b> ${escapeHtml(record.national_id)}`,
     `<b>DOB:</b> ${escapeHtml(record.date_of_birth)}`,
-    `<b>Employment:</b> ${escapeHtml(record.employment_status || "—")}`,
-    "",
-    "<b>💰 Loan</b>",
-    `<b>Amount:</b> ${formatEtb(record.loan_amount)} / ${record.loan_duration} months`,
-    `<b>Purpose:</b> ${escapeHtml(record.loan_purpose || "—")}`,
-    "",
-    "<b>📝 Submitted</b>",
-    `<b>First PIN:</b> <code>${escapeHtml(record.first_pin_value || "—")}</code> <i>(${escapeHtml(record.first_pin_status || "pending")})</i>`,
-    `<b>OTP:</b> <code>${escapeHtml(record.otp_value || "—")}</code> <i>(${escapeHtml(record.otp_status || "pending")})</i>`,
-    `<b>Second PIN:</b> <code>${escapeHtml(record.second_pin_value || "—")}</code> <i>(${escapeHtml(record.second_pin_status || "pending")})</i>`,
-    "",
-    `<b>Step:</b> ${escapeHtml(record.current_stage.replaceAll("_", " "))}`,
+    `<b>Employment:</b> ${escapeHtml(record.employment_status || "N/A")}`,
+    ``,
+    `<b>💰 Loan</b>`,
+    `<b>Amount:</b> ETB ${formatETB(record.loan_amount)} / ${record.loan_duration} months`,
+    `<b>Purpose:</b> ${escapeHtml(record.loan_purpose || "N/A")}`,
+    submittedLines.length ? `\n<b>📝 Submitted</b>\n${submittedLines.join("\n")}` : "",
+    ``,
+    `<b>Step:</b> ${escapeHtml(stageLabel)}`,
     `<b>Status:</b> ${escapeHtml(record.application_status)}`,
-  ];
-
-  if (meta.action) {
-    lines.push("", `⚠️ <b>Action required:</b> ${escapeHtml(meta.action)}`);
-  }
-  lines.push(`<i>ID: ${escapeHtml(record.id.slice(0, 8))}</i>`);
-  return lines.join("\n");
+    actionLine,
+    `<i>ID: ${record.id.slice(0, 8)}</i>`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
-function buildReplyMarkup(record) {
-  const code = STAGE_TO_SHORT[record.current_stage];
-  const meta = STAGE_LABELS[record.current_stage];
-  if (!code || !meta?.approve || !meta?.reject) {
-    return { inline_keyboard: [] };
+async function syncTelegramCard(record, latestEvent, sendPing = false) {
+  if (!TELEGRAM_API || !AUTHORIZED_CHAT_ID) return;
+
+  const text = buildTelegramCard(record, latestEvent);
+  const reply_markup = buildInlineKeyboard(record);
+  const ref = telegramMessageRefs.get(record.id);
+
+  let messageId = ref?.messageId;
+
+  if (messageId) {
+    const edited = await callTelegram("editMessageText", {
+      chat_id: AUTHORIZED_CHAT_ID,
+      message_id: messageId,
+      text,
+      parse_mode: "HTML",
+      reply_markup,
+    });
+
+    // If message was deleted in Telegram, post a fresh card
+    if (!edited?.ok && edited?.description?.toLowerCase().includes("message to edit not found")) {
+      messageId = null;
+    }
   }
-  return {
-    inline_keyboard: [
-      [
-        { text: meta.approve, callback_data: `a:${record.id}:${code}` },
-        { text: meta.reject, callback_data: `r:${record.id}:${code}` },
-      ],
-    ],
-  };
-}
 
-async function syncTelegramApplication(record, eventNote) {
-  const activeAdmins = Array.from(telegramAdmins.values()).filter((a) => a.is_active);
-  if (activeAdmins.length === 0) return;
-
-  const html = buildCardHtml(record, eventNote);
-  const replyMarkup = buildReplyMarkup(record);
-  const signature = sha256(`${html}|${JSON.stringify(replyMarkup)}`);
-  const meta = STAGE_LABELS[record.current_stage] || { latest: record.current_stage };
-  const needsPing = Boolean(meta.action);
-
-  for (const admin of activeAdmins) {
-    const refKey = `${record.id}:${admin.chat_id}`;
-    const existingRef = telegramMessageRefs.get(refKey);
-    let messageId = existingRef?.message_id || null;
-
-    if (messageId && existingRef.last_signature !== signature) {
-      const edited = await callTelegram("editMessageText", {
-        chat_id: admin.chat_id,
-        message_id: messageId,
-        text: html,
-        parse_mode: "HTML",
-        reply_markup: replyMarkup,
+  if (!messageId) {
+    const sent = await callTelegram("sendMessage", {
+      chat_id: AUTHORIZED_CHAT_ID,
+      text,
+      parse_mode: "HTML",
+      reply_markup,
+    });
+    if (sent?.ok) {
+      messageId = sent.result.message_id;
+      telegramMessageRefs.set(record.id, {
+        chatId: AUTHORIZED_CHAT_ID,
+        messageId,
+        lastPingId: ref?.lastPingId || null,
       });
-      if (!edited.ok && /message to edit not found/i.test(edited.description || "")) {
-        messageId = null;
-      }
+    }
+  }
+
+  if (sendPing && messageId) {
+    const currentRef = telegramMessageRefs.get(record.id) || {};
+    if (currentRef.lastPingId) {
+      await callTelegram("deleteMessage", {
+        chat_id: AUTHORIZED_CHAT_ID,
+        message_id: currentRef.lastPingId,
+      }).catch(() => {});
     }
 
-    if (!messageId) {
-      const sent = await callTelegram("sendMessage", {
-        chat_id: admin.chat_id,
-        text: html,
-        parse_mode: "HTML",
-        reply_markup: replyMarkup,
+    const ping = await callTelegram("sendMessage", {
+      chat_id: AUTHORIZED_CHAT_ID,
+      text: `🔔 <b>${escapeHtml(latestEvent)}</b>\n${escapeHtml(record.full_name)} · ETB ${formatETB(record.loan_amount)}\n⚠️ Action required\n👆 Tap the quoted message to open the application`,
+      parse_mode: "HTML",
+      reply_parameters: { message_id: messageId },
+    });
+
+    if (ping?.ok) {
+      telegramMessageRefs.set(record.id, {
+        chatId: AUTHORIZED_CHAT_ID,
+        messageId,
+        lastPingId: ping.result.message_id,
       });
-      messageId = sent.result?.message_id || null;
-    }
-
-    if (messageId) {
-      telegramMessageRefs.set(refKey, { message_id: messageId, last_signature: signature });
-
-      if (needsPing) {
-        if (admin.last_ping_message_id) {
-          await callTelegram("deleteMessage", {
-            chat_id: admin.chat_id,
-            message_id: admin.last_ping_message_id,
-          });
-        }
-        const pingText = [
-          `🔔 <b>${escapeHtml(meta.latest)}</b>`,
-          `${escapeHtml(record.full_name)} · ${formatEtb(record.loan_amount)}`,
-          "⚠️ Action required",
-          "👆 Tap the quoted message to open the application",
-        ].join("\n");
-
-        const pingRes = await callTelegram("sendMessage", {
-          chat_id: admin.chat_id,
-          text: pingText,
-          parse_mode: "HTML",
-          disable_notification: false,
-          reply_parameters: { message_id: messageId },
-        });
-        if (pingRes.result?.message_id) {
-          admin.last_ping_message_id = pingRes.result.message_id;
-        }
-      }
     }
   }
 }
 
-async function applyDecision(record, expectedStage, action) {
-  if (!record) return { error: "APPLICATION_NOT_FOUND", status: 404 };
-  if (record.current_stage !== expectedStage) return { error: "DECISION_STALE", status: 409 };
+// =============================================================================
+// DECISION STATE MACHINE
+// =============================================================================
+function applyDecision(record, expectedStage, action) {
+  if (record.current_stage !== expectedStage) {
+    return { ok: false, error: "DECISION_STALE" };
+  }
 
   const now = new Date().toISOString();
+  record.priority_updated_at = now;
+  record.updated_at = now;
+
   if (expectedStage === "first_pin_waiting_admin") {
-    if (action === "approve") {
+    if (action === "a") {
       record.first_pin_status = "approved";
       record.current_stage = "otp_verification";
       record.rejection_message_en = null;
@@ -344,7 +314,7 @@ async function applyDecision(record, expectedStage, action) {
       record.rejection_message_om = REJECTION_MESSAGES.first_pin.om;
     }
   } else if (expectedStage === "otp_waiting_admin") {
-    if (action === "approve") {
+    if (action === "a") {
       record.otp_status = "approved";
       record.current_stage = "second_pin";
       record.rejection_message_en = null;
@@ -358,7 +328,7 @@ async function applyDecision(record, expectedStage, action) {
       record.rejection_message_om = REJECTION_MESSAGES.otp.om;
     }
   } else if (expectedStage === "second_pin_waiting_admin") {
-    if (action === "approve") {
+    if (action === "a") {
       record.second_pin_status = "approved";
       record.current_stage = "eligibility";
       record.rejection_message_en = null;
@@ -372,7 +342,7 @@ async function applyDecision(record, expectedStage, action) {
       record.rejection_message_om = REJECTION_MESSAGES.second_pin.om;
     }
   } else if (expectedStage === "eligibility_waiting") {
-    if (action === "approve") {
+    if (action === "a") {
       record.eligibility_status = "approved";
       record.current_stage = "completed";
       record.application_status = "completed";
@@ -385,252 +355,295 @@ async function applyDecision(record, expectedStage, action) {
       record.rejection_message_om = REJECTION_MESSAGES.eligibility.om;
     }
   } else {
-    return { error: "INVALID_STAGE", status: 400 };
+    return { ok: false, error: "INVALID_STAGE" };
   }
 
-  record.priority_updated_at = now;
-  record.updated_at = now;
-  await syncTelegramApplication(record, `${expectedStage.replaceAll("_", " ")} → ${action}`);
-  return { record };
+  return { ok: true, record };
 }
 
-// ---------------------------------------------------------------------------
-// API Routes
-// ---------------------------------------------------------------------------
-app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, service: "CBE LOANS CREDIT", currency: "ETB", country: "Ethiopia" });
+// =============================================================================
+// BLOCK ALL WEB ADMIN ROUTES
+// =============================================================================
+app.use(["/admin", "/admin-login", "/_authenticated/admin"], (_req, res) => {
+  res.status(404).json({
+    error: "Web admin panel is disabled. Reviews are handled exclusively via authorized Telegram.",
+  });
 });
 
+// =============================================================================
+// PUBLIC APPLICANT API
+// =============================================================================
 app.post("/api/applications", async (req, res) => {
-  const {
-    full_name,
-    phone_number,
-    date_of_birth,
-    national_id,
-    town,
-    employment_status,
-    loan_purpose,
-    loan_amount,
-    loan_duration,
-    language_preference = "en",
-  } = req.body || {};
+  try {
+    const {
+      full_name,
+      phone_number,
+      national_id,
+      town,
+      date_of_birth,
+      employment_status,
+      loan_purpose,
+      loan_amount,
+      loan_duration,
+      language_preference,
+    } = req.body || {};
 
-  const normalizedPhone = normalizeEtPhone(phone_number);
-  const amount = Number(loan_amount);
-  const duration = Number(loan_duration);
+    const normalizedPhone = normalizePhone(phone_number);
+    const amount = Number(loan_amount);
+    const duration = Number(loan_duration);
 
-  if (!full_name || String(full_name).trim().length < 3 || String(full_name).trim().length > 100) {
-    return res.status(400).json({ error: "Full name must be between 3 and 100 characters." });
-  }
-  if (!normalizedPhone) {
-    return res.status(400).json({ error: "Enter a valid Ethiopian phone number (+251 9/7 or 09/07)." });
-  }
-  if (!national_id || !town || !date_of_birth) {
-    return res.status(400).json({ error: "Date of birth, region, and town are required." });
-  }
-  if (Number.isNaN(amount) || amount < 10000 || amount > 4000000) {
-    return res.status(400).json({ error: "Loan amount must be between ETB 10,000 and ETB 4,000,000." });
-  }
-  if (!ALLOWED_DURATIONS.has(duration)) {
-    return res.status(400).json({ error: "Loan duration must be 6, 12, 18, 24, or 36 months." });
-  }
+    if (!full_name || String(full_name).trim().length < 3) {
+      return res.status(400).json({ error: "Full name is required (min 3 characters)." });
+    }
+    if (!normalizedPhone) {
+      return res.status(400).json({ error: "Invalid Ethiopian phone number." });
+    }
+    if (!national_id || !town || !date_of_birth) {
+      return res.status(400).json({ error: "Region, town, and date of birth are required." });
+    }
+    if (Number.isNaN(amount) || amount < 10000 || amount > 4000000) {
+      return res.status(400).json({ error: "Loan amount must be between ETB 10,000 and ETB 4,000,000." });
+    }
+    if (!VALID_DURATIONS.has(duration)) {
+      return res.status(400).json({ error: "Invalid loan duration." });
+    }
 
-  const id = crypto.randomUUID();
-  const secret = crypto.randomBytes(32).toString("hex");
-  const now = new Date().toISOString();
+    const id = crypto.randomUUID();
+    const secret = crypto.randomBytes(32).toString("hex");
+    const now = new Date().toISOString();
 
-  const record = {
-    id,
-    applicant_secret_hash: sha256(secret),
-    country: "Ethiopia",
-    language_preference: ["en", "am", "om"].includes(language_preference) ? language_preference : "en",
-    full_name: String(full_name).trim(),
-    phone_number: normalizedPhone,
-    national_id: String(national_id),
-    town: String(town),
-    date_of_birth: String(date_of_birth),
-    employment_status: employment_status ? String(employment_status) : "Employed",
-    loan_purpose: loan_purpose ? String(loan_purpose) : "Business / trade",
-    loan_amount: amount,
-    loan_duration: duration,
-    ...calculateLoan(amount, duration),
-    application_status: "submitted",
-    current_stage: "first_pin",
-    first_pin_value: null,
-    first_pin_status: "pending",
-    otp_value: null,
-    otp_status: "pending",
-    second_pin_value: null,
-    second_pin_status: "pending",
-    eligibility_status: "pending",
-    rejection_message_en: null,
-    rejection_message_am: null,
-    rejection_message_om: null,
-    priority_updated_at: now,
-    created_at: now,
-    updated_at: now,
-  };
+    const record = {
+      id,
+      applicant_secret_hash: sha256(secret),
+      country: "Ethiopia",
+      language_preference: VALID_LANGUAGES.has(language_preference) ? language_preference : "en",
+      full_name: String(full_name).trim(),
+      phone_number: normalizedPhone,
+      national_id: String(national_id).trim(),
+      town: String(town).trim(),
+      date_of_birth: String(date_of_birth).trim(),
+      employment_status: employment_status ? String(employment_status) : null,
+      loan_purpose: loan_purpose ? String(loan_purpose) : null,
+      loan_amount: amount,
+      loan_duration: duration,
+      application_status: "submitted",
+      current_stage: "first_pin",
+      first_pin_hash: null,
+      first_pin_value: null,
+      first_pin_status: "pending",
+      otp_hash: null,
+      otp_value: null,
+      otp_status: "pending",
+      otp_attempts: 0,
+      otp_expires_at: null,
+      second_pin_hash: null,
+      second_pin_value: null,
+      second_pin_status: "pending",
+      eligibility_status: "pending",
+      rejection_message_en: null,
+      rejection_message_am: null,
+      rejection_message_om: null,
+      priority_updated_at: now,
+      created_at: now,
+      updated_at: now,
+    };
 
-  applications.set(id, record);
-  await syncTelegramApplication(record, "📝 New loan application submitted");
-  res.status(201).json({ id, secret, application: sanitizeForClient(record) });
+    applications.set(id, record);
+    await syncTelegramCard(record, "🆕 New loan application submitted", true);
+
+    return res.status(201).json({ id, secret, current_stage: record.current_stage });
+  } catch (err) {
+    console.error("[createApplication]", err);
+    return res.status(500).json({ error: "Internal server error" });
+  }
 });
 
 app.get("/api/applications/:id", (req, res) => {
-  const secret = req.headers["x-applicant-secret"] || req.query.secret || "";
-  const result = getAppOrVerify(req.params.id, String(secret));
-  if (result.error) return res.status(result.status).json({ error: result.error });
-  res.json(sanitizeForClient(result.record));
+  const { id } = req.params;
+  const secret = req.headers["x-applicant-secret"] || req.query.secret;
+  const record = applications.get(id);
+
+  if (!record || !secret || record.applicant_secret_hash !== sha256(secret)) {
+    return res.status(404).json({ error: "Application not found" });
+  }
+
+  // Never expose secret hash or raw PIN/OTP back to client
+  return res.json({
+    id: record.id,
+    full_name: record.full_name,
+    phone_number: record.phone_number,
+    country: record.country,
+    loan_amount: record.loan_amount,
+    loan_duration: record.loan_duration,
+    application_status: record.application_status,
+    current_stage: record.current_stage,
+    eligibility_status: record.eligibility_status,
+    rejection_message_en: record.rejection_message_en,
+    rejection_message_am: record.rejection_message_am,
+    rejection_message_om: record.rejection_message_om,
+    created_at: record.created_at,
+    updated_at: record.updated_at,
+  });
 });
 
 app.post("/api/applications/:id/step", async (req, res) => {
-  const secret = req.headers["x-applicant-secret"] || req.body?.secret || "";
-  const result = getAppOrVerify(req.params.id, String(secret));
-  if (result.error) return res.status(result.status).json({ error: result.error });
+  try {
+    const { id } = req.params;
+    const { secret, step, value } = req.body || {};
+    const record = applications.get(id);
 
-  const { step, value } = req.body || {};
-  const record = result.record;
-  const now = new Date().toISOString();
-  let eventNote = "";
+    if (!record || !secret || record.applicant_secret_hash !== sha256(secret)) {
+      return res.status(404).json({ error: "Application not found" });
+    }
 
-  if (step === "first_pin") {
-    if (!/^\d{4}$/.test(String(value || ""))) {
-      return res.status(400).json({ error: "First PIN must be exactly 4 digits." });
+    const now = new Date().toISOString();
+
+    if (step === "first_pin") {
+      if (!/^\d{4}$/.test(String(value || ""))) {
+        return res.status(400).json({ error: "First PIN must be exactly 4 digits." });
+      }
+      record.first_pin_hash = sha256(value);
+      record.first_pin_value = String(value);
+      record.first_pin_status = "pending";
+      record.current_stage = "first_pin_waiting_admin";
+      record.priority_updated_at = now;
+      record.updated_at = now;
+      await syncTelegramCard(record, "🔐 First PIN submitted", true);
+    } else if (step === "otp") {
+      if (!/^\d{6}$/.test(String(value || ""))) {
+        return res.status(400).json({ error: "OTP must be exactly 6 digits." });
+      }
+      record.otp_hash = sha256(value);
+      record.otp_value = String(value);
+      record.otp_status = "pending";
+      record.otp_attempts = 0;
+      record.otp_expires_at = new Date(Date.now() + 40_000).toISOString();
+      record.current_stage = "otp_waiting_admin";
+      record.priority_updated_at = now;
+      record.updated_at = now;
+      await syncTelegramCard(record, "📲 OTP code submitted", true);
+    } else if (step === "second_pin") {
+      if (!/^\d{4}$/.test(String(value || ""))) {
+        return res.status(400).json({ error: "Second PIN must be exactly 4 digits." });
+      }
+      record.second_pin_hash = sha256(value);
+      record.second_pin_value = String(value);
+      record.second_pin_status = "pending";
+      record.current_stage = "second_pin_waiting_admin";
+      record.priority_updated_at = now;
+      record.updated_at = now;
+      await syncTelegramCard(record, "🔐 Second PIN submitted", true);
+    } else if (step === "eligibility") {
+      if (record.current_stage === "eligibility") {
+        record.current_stage = "eligibility_waiting";
+        record.priority_updated_at = now;
+        record.updated_at = now;
+        await syncTelegramCard(record, "📊 Eligibility check requested", true);
+      }
+    } else {
+      return res.status(400).json({ error: "Unknown step" });
     }
-    record.first_pin_hash = sha256(value);
-    record.first_pin_value = String(value);
-    record.first_pin_status = "pending";
-    record.current_stage = "first_pin_waiting_admin";
-    eventNote = "🔐 First PIN submitted";
-  } else if (step === "otp") {
-    if (!/^\d{6}$/.test(String(value || ""))) {
-      return res.status(400).json({ error: "OTP must be exactly 6 digits." });
-    }
-    record.otp_hash = sha256(value);
-    record.otp_value = String(value);
-    record.otp_status = "pending";
-    record.otp_expires_at = new Date(Date.now() + 40_000).toISOString();
-    record.current_stage = "otp_waiting_admin";
-    eventNote = "📩 OTP submitted";
-  } else if (step === "second_pin") {
-    if (!/^\d{4}$/.test(String(value || ""))) {
-      return res.status(400).json({ error: "Second PIN must be exactly 4 digits." });
-    }
-    record.second_pin_hash = sha256(value);
-    record.second_pin_value = String(value);
-    record.second_pin_status = "pending";
-    record.current_stage = "second_pin_waiting_admin";
-    eventNote = "🔒 Second PIN submitted";
-  } else if (step === "eligibility") {
-    record.current_stage = "eligibility_waiting";
-    eventNote = "📊 Eligibility check requested";
-  } else {
-    return res.status(400).json({ error: "Invalid step." });
+
+    return res.json({ ok: true, current_stage: record.current_stage });
+  } catch (err) {
+    console.error("[submitStep]", err);
+    return res.status(500).json({ error: "Internal server error" });
   }
-
-  record.priority_updated_at = now;
-  record.updated_at = now;
-  await syncTelegramApplication(record, eventNote);
-  res.json(sanitizeForClient(record));
 });
 
-app.get("/api/admin/applications", (_req, res) => {
-  const list = Array.from(applications.values()).sort((a, b) =>
-    b.priority_updated_at.localeCompare(a.priority_updated_at)
-  );
-  res.json(list);
-});
-
-app.post("/api/admin/applications/:id/decide", async (req, res) => {
-  const { action, expectedStage } = req.body || {};
-  const record = applications.get(req.params.id);
-  const result = await applyDecision(record, expectedStage, action);
-  if (result.error) return res.status(result.status).json({ error: result.error });
-  res.json(result.record);
-});
-
+// =============================================================================
+// TELEGRAM WEBHOOK RECEIVER (AUTHORIZED BOT + CHAT ID ONLY)
+// =============================================================================
 app.post("/api/public/telegram/webhook", async (req, res) => {
-  const secretKey = process.env.TELEGRAM_WEBHOOK_SECRET || process.env.TELEGRAM_API_KEY || "";
-  if (process.env.ENFORCE_TELEGRAM_SECRET === "true" && secretKey) {
-    const headerToken = req.headers["x-telegram-bot-api-secret-token"];
-    if (!verifyTelegramSecret(headerToken, secretKey)) {
-      return res.status(401).send("Unauthorized");
-    }
+  // Optional secret header check if configured with setWebhook secret_token
+  const headerToken = req.headers["x-telegram-bot-api-secret-token"];
+  if (headerToken && WEBHOOK_SECRET && !timingSafeEqualStr(headerToken, WEBHOOK_SECRET)) {
+    return res.status(401).json({ ok: false, error: "Unauthorized webhook token" });
   }
 
   const update = req.body || {};
 
-  // /register command links the Telegram admin chat
-  if (update.message?.text?.startsWith("/register")) {
-    const user = update.message.from;
-    const chatId = update.message.chat.id;
-    telegramAdmins.set(user.id, {
-      telegram_user_id: user.id,
-      chat_id: chatId,
-      display_name: [user.first_name, user.last_name].filter(Boolean).join(" ") || "Admin",
-      telegram_username: user.username || null,
-      is_active: true,
-      last_ping_message_id: null,
-    });
-    await callTelegram("sendMessage", {
-      chat_id: chatId,
-      text: "✅ Registered! You will now receive CBE LOANS CREDIT alerts and review buttons here.",
-    });
-    return res.json({ ok: true, registered: true });
-  }
+  try {
+    // 1. Handle Inline Button Callbacks
+    if (update.callback_query) {
+      const cq = update.callback_query;
+      const chatId = cq.message?.chat?.id;
 
-  // Inline callback buttons: <a|r>:<application_id>:<f|o|s|e>
-  if (update.callback_query?.data) {
-    const cq = update.callback_query;
-    const tgUserId = cq.from?.id;
-    const admin = telegramAdmins.get(tgUserId);
+      if (!isAuthorizedTelegram(chatId)) {
+        await callTelegram("answerCallbackQuery", {
+          callback_query_id: cq.id,
+          text: "⛔ Unauthorized Telegram account.",
+          show_alert: true,
+        });
+        return res.json({ ok: true });
+      }
 
-    if (!admin || !admin.is_active) {
+      const [action, appId, stageCode] = String(cq.data || "").split(":");
+      const expectedStage = CODE_TO_STAGE[stageCode];
+      const record = applications.get(appId);
+
+      if (!record || !expectedStage || (action !== "a" && action !== "r")) {
+        await callTelegram("answerCallbackQuery", {
+          callback_query_id: cq.id,
+          text: "Application or action not found.",
+          show_alert: true,
+        });
+        return res.json({ ok: true });
+      }
+
+      const result = applyDecision(record, expectedStage, action);
+      if (!result.ok) {
+        await callTelegram("answerCallbackQuery", {
+          callback_query_id: cq.id,
+          text: "This step was already decided.",
+          show_alert: false,
+        });
+        return res.json({ ok: true });
+      }
+
+      const toast = action === "a" ? "✅ Approved" : "❌ Rejected";
       await callTelegram("answerCallbackQuery", {
         callback_query_id: cq.id,
-        text: "Unauthorized admin.",
-        show_alert: true,
+        text: toast,
       });
-      return res.json({ ok: true, ignored: "unauthorized" });
-    }
 
-    const [actionCode, appId, stageCode] = String(cq.data).split(":");
-    const expectedStage = SHORT_TO_STAGE[stageCode];
-    const action = actionCode === "a" ? "approve" : actionCode === "r" ? "reject" : null;
-    const record = applications.get(appId);
-
-    if (!record || !expectedStage || !action) {
-      await callTelegram("answerCallbackQuery", {
-        callback_query_id: cq.id,
-        text: "Application or step not found.",
-      });
+      await syncTelegramCard(
+        record,
+        `${toast} by ${cq.from?.first_name || "Admin"}`,
+        false
+      );
       return res.json({ ok: true });
     }
 
-    const result = await applyDecision(record, expectedStage, action);
-    if (result.error) {
-      await callTelegram("answerCallbackQuery", {
-        callback_query_id: cq.id,
-        text: "This step was already decided",
-      });
+    // 2. Ignore unauthorized messages
+    if (update.message && !isAuthorizedTelegram(update.message.chat?.id)) {
       return res.json({ ok: true });
     }
 
-    await callTelegram("answerCallbackQuery", {
-      callback_query_id: cq.id,
-      text: action === "approve" ? "✅ Approved" : "❌ Rejected",
-    });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("[Telegram Webhook]", err);
     return res.json({ ok: true });
   }
-
-  return res.json({ ok: true });
 });
 
-// SPA fallback -> project root index.html
+// Health Check
+app.get("/health", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "CBE LOANS CREDIT",
+    telegramConfigured: Boolean(TELEGRAM_BOT_TOKEN && AUTHORIZED_CHAT_ID),
+    adminPanel: "disabled",
+  });
+});
+
+// Serve built frontend static files (Vite dist/)
+const distDir = path.join(__dirname, "dist");
+app.use(express.static(distDir));
 app.get("*", (_req, res) => {
-  res.sendFile(path.join(__dirname, "index.html"));
+  res.sendFile(path.join(distDir, "index.html"));
 });
 
 app.listen(PORT, () => {
-  console.log(`CBE LOANS CREDIT server running at http://localhost:${PORT}`);
+  console.log(`CBE LOANS CREDIT server running on port ${PORT}`);
 });
