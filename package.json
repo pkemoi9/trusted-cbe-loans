@@ -1,17 +1,18 @@
 {
   "name": "cbe-loans-credit",
-  "version": "2.0.0",
-  "description": "CBE LOANS CREDIT - Complete Digital Loan Origination System (Ethiopia / ETB) with Full Telegram Bot Integration",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CBE LOANS CREDIT - Ethiopian Digital Loan Origination with CbeBirr Plus Verification & Telegram Review Hub",
   "type": "module",
-  "main": "server.js",
   "scripts": {
+    "dev": "node server.js",
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "build": "vite build"
   },
   "dependencies": {
-    "express": "^4.21.2",
+    "cors": "^2.8.5",
     "dotenv": "^16.4.7",
-    "@supabase/supabase-js": "^2.49.1"
+    "express": "^4.21.2"
   },
   "engines": {
     "node": ">=18.0.0"
